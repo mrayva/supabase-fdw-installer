@@ -1,0 +1,134 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Shell Syntax Check
+        run: |
+          bash -n install_supabase_fdw.sh
+          bash -n smoke_test.sh
+
+      - name: Python Syntax Check
+        run: python3 -m py_compile generate_wrappers_metadata.py
+
+      - name: Clone Upstream Wrappers
+        run: git clone --depth 1 https://github.com/supabase/wrappers.git /tmp/supabase-wrappers
+
+      - name: Regenerate Metadata
+        run: |
+          python3 ./generate_wrappers_metadata.py \
+            --wrappers-root /tmp/supabase-wrappers \
+            --output ./wrappers_metadata.generated.sh
+
+      - name: Verify Metadata Snapshot Is Current
+        run: diff -u wrappers_metadata.sh wrappers_metadata.generated.sh
+
+      - name: Installer Help Check
+        run: |
+          ./install_supabase_fdw.sh --list >/tmp/install_list.txt
+          test -s /tmp/install_list.txt
+
+  postgres-smoke:
+    runs-on: ubuntu-latest
+    needs: validate
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PostgreSQL and Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            postgresql \
+            postgresql-server-dev-all \
+            build-essential \
+            libssl-dev \
+            pkg-config \
+            libclang-dev \
+            clang \
+            cmake \
+            libreadline-dev \
+            zlib1g-dev \
+            flex \
+            bison
+
+      - name: Start PostgreSQL and Set Password
+        run: |
+          sudo systemctl start postgresql
+          sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'postgres';"
+
+      - name: Detect PostgreSQL Version
+        run: |
+          echo "PG_VERSION=$(pg_config --version | grep -oE '[0-9]+' | head -1)" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and Install Stripe Wrapper
+        env:
+          PG_PASSWORD: postgres
+        run: |
+          ./install_supabase_fdw.sh \
+            --fdw stripe_fdw \
+            --pg-version "$PG_VERSION" \
+            --pg-password "$PG_PASSWORD" \
+            --skip-system-deps
+
+      - name: PostgreSQL Smoke Test
+        env:
+          PG_PASSWORD: postgres
+        run: |
+          ./smoke_test.sh
+
+      - name: Build and Register Wasm Wrapper Runtime
+        env:
+          PG_PASSWORD: postgres
+        run: |
+          ./install_supabase_fdw.sh \
+            --fdw shopify_fdw \
+            --pg-version "$PG_VERSION" \
+            --pg-password "$PG_PASSWORD" \
+            --skip-system-deps \
+            --skip-pgrx-init
+
+      - name: Wasm Server Smoke Test
+        env:
+          PG_PASSWORD: postgres
+        run: |
+          PGPASSWORD="$PG_PASSWORD" psql -U postgres -d postgres -v ON_ERROR_STOP=1 <<'EOF'
+          DROP SERVER IF EXISTS shopify_server_smoke CASCADE;
+          CREATE SERVER shopify_server_smoke
+            FOREIGN DATA WRAPPER wasm_wrapper
+            OPTIONS (
+              fdw_package_url 'https://github.com/supabase/wrappers/releases/download/wasm_shopify_fdw_v0.1.0/shopify_fdw.wasm',
+              fdw_package_name 'supabase:shopify-fdw',
+              fdw_package_version '0.1.0',
+              fdw_package_checksum '96ff21191d46f60cddca7ee456b6f6ddf206602d63b8a0e97243a2a8d1303166',
+              shop 'example-shop',
+              access_token 'example-token'
+            );
+          SELECT srvname
+          FROM pg_foreign_server
+          WHERE srvname = 'shopify_server_smoke';
+          DROP SERVER shopify_server_smoke CASCADE;
+          EOF

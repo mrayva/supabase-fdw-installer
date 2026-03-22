@@ -1,66 +1,42 @@
 #!/bin/bash
-#
-# Supabase Wrappers FDW Installation Script
-# Installs Foreign Data Wrappers for PostgreSQL 18
-#
-# Usage: ./install_supabase_fdw.sh [--build-only] [--install-only] [--fdw <fdw_name>]
-#
-# PostgreSQL credentials (modify as needed):
-PG_USER="postgres"
-PG_PASSWORD="postgres"
-PG_HOST="localhost"
-PG_PORT="5432"
-PG_DATABASE="postgres"
+set -euo pipefail
 
-# Configuration
-WRAPPERS_REPO="https://github.com/supabase/wrappers.git"
-INSTALL_DIR="${HOME}/supabase-wrappers"
-PG_VERSION="18"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Colors for output
+PG_USER="${PG_USER:-postgres}"
+PG_PASSWORD="${PG_PASSWORD:-postgres}"
+PG_HOST="${PG_HOST:-localhost}"
+PG_PORT="${PG_PORT:-5432}"
+PG_DATABASE="${PG_DATABASE:-postgres}"
+
+WRAPPERS_REPO="${WRAPPERS_REPO:-https://github.com/supabase/wrappers.git}"
+INSTALL_DIR="${INSTALL_DIR:-${HOME}/supabase-wrappers}"
+PG_VERSION="${PG_VERSION:-18}"
+PGRX_VERSION="${PGRX_VERSION:-0.16.1}"
+SKIP_SYSTEM_DEPS="${SKIP_SYSTEM_DEPS:-false}"
+SKIP_PGRX_INIT="${SKIP_PGRX_INIT:-false}"
+REFRESH_METADATA="${REFRESH_METADATA:-false}"
+METADATA_FILE="${METADATA_FILE:-${SCRIPT_DIR}/wrappers_metadata.sh}"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Native FDWs (built from Rust source)
-NATIVE_FDWS=(
-    "airtable_fdw"
-    "auth0_fdw"
-    "bigquery_fdw"
-    "clickhouse_fdw"
-    "cognito_fdw"
-    "duckdb_fdw"
-    "firebase_fdw"
-    "iceberg_fdw"
-    "logflare_fdw"
-    "mssql_fdw"
-    "redis_fdw"
-    "s3_fdw"
-    "s3vectors_fdw"
-    "stripe_fdw"
-)
+if [ ! -f "$METADATA_FILE" ]; then
+    echo "Missing metadata file: $METADATA_FILE" >&2
+    exit 1
+fi
 
-# WASM FDWs (loaded dynamically, no compile needed)
-WASM_FDWS=(
-    "cal_fdw"
-    "calendly_fdw"
-    "cfd1_fdw"       # Cloudflare D1
-    "clerk_fdw"
-    "hubspot_fdw"
-    "infura_fdw"
-    "notion_fdw"
-    "openapi_fdw"
-    "orb_fdw"
-    "paddle_fdw"
-    "slack_fdw"
-    "snowflake_fdw"
-)
+# shellcheck source=/dev/null
+source "$METADATA_FILE"
 
-# Default: install all FDWs
 SELECTED_FDW=""
 BUILD_ONLY=false
 INSTALL_ONLY=false
+PRINT_WASM_PACKAGE=false
+REPORT_WRAPPERS=()
+REPORT_STATUSES=()
 
 log_info() {
     echo -e "${GREEN}[INFO]${NC} $1"
@@ -75,89 +51,140 @@ log_error() {
 }
 
 usage() {
-    echo "Usage: $0 [OPTIONS]"
+    local exit_code="${1:-0}"
+    cat <<EOF
+Usage: $0 [OPTIONS]
+
+Options:
+  --build-only              Only build, do not register in PostgreSQL
+  --install-only            Only register in PostgreSQL; assume binaries are already installed
+  --fdw <name>              Scope the run to a specific FDW
+  --pg-version <version>    PostgreSQL major version
+  --pg-user <user>          PostgreSQL user
+  --pg-password <password>  PostgreSQL password
+  --pg-host <host>          PostgreSQL host
+  --pg-port <port>          PostgreSQL port
+  --pg-database <db>        PostgreSQL database
+  --install-dir <dir>       Local checkout path for supabase/wrappers
+  --repo <url>              Wrappers git repository URL
+  --skip-system-deps        Skip system package installation
+  --skip-pgrx-init          Skip cargo-pgrx install/init
+  --refresh-metadata        Regenerate local metadata from the upstream checkout
+  --print-wasm-package      Print latest Wasm package metadata for --fdw <name>
+  --list                    List supported FDWs
+  --help                    Show this help message
+
+Environment variables:
+  PG_USER, PG_PASSWORD, PG_HOST, PG_PORT, PG_DATABASE
+  PG_VERSION, INSTALL_DIR, WRAPPERS_REPO, PGRX_VERSION
+  SKIP_SYSTEM_DEPS=true, SKIP_PGRX_INIT=true, REFRESH_METADATA=true
+EOF
     echo ""
-    echo "Options:"
-    echo "  --build-only         Only build, don't install to PostgreSQL"
-    echo "  --install-only       Only install (assumes already built)"
-    echo "  --fdw <name>         Install specific FDW (e.g., stripe_fdw, bigquery_fdw)"
-    echo "  --list               List all available FDWs"
-    echo "  --help               Show this help message"
+    echo "Available Native FDWs:"
+    printf '  - %s\n' "${NATIVE_FDWS[@]}"
     echo ""
-    echo "Available Native FDWs (require compilation):"
-    for fdw in "${NATIVE_FDWS[@]}"; do
-        echo "  - $fdw"
+    echo "Available WASM FDWs:"
+    printf '  - %s\n' "${WASM_FDWS[@]}"
+    exit "$exit_code"
+}
+
+array_contains() {
+    local needle="$1"
+    shift
+    local item
+    for item in "$@"; do
+        if [ "$item" = "$needle" ]; then
+            return 0
+        fi
     done
+    return 1
+}
+
+require_command() {
+    local cmd="$1"
+    local message="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        log_error "$message"
+        exit 1
+    fi
+}
+
+psql_cmd() {
+    PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" "$@"
+}
+
+sql_quote() {
+    printf "%s" "$1" | sed "s/'/''/g"
+}
+
+fdw_to_catalog_name() {
+    printf '%s' "${1%_fdw}"
+}
+
+is_native_fdw() {
+    array_contains "$1" "${NATIVE_FDWS[@]}"
+}
+
+is_wasm_fdw() {
+    array_contains "$1" "${WASM_FDWS[@]}"
+}
+
+validate_selected_fdw() {
+    if [ -z "$SELECTED_FDW" ]; then
+        return 0
+    fi
+    if is_native_fdw "$SELECTED_FDW" || is_wasm_fdw "$SELECTED_FDW"; then
+        return 0
+    fi
+    log_error "Unknown FDW: $SELECTED_FDW"
     echo ""
-    echo "Available WASM FDWs (no compilation needed):"
-    for fdw in "${WASM_FDWS[@]}"; do
-        echo "  - $fdw"
-    done
-    exit 0
+    usage 1
+}
+
+validate_modes() {
+    if [ "$BUILD_ONLY" = true ] && [ "$INSTALL_ONLY" = true ]; then
+        log_error "--build-only and --install-only cannot be used together."
+        exit 1
+    fi
+    if [ "$PRINT_WASM_PACKAGE" = true ] && [ -z "$SELECTED_FDW" ]; then
+        log_error "--print-wasm-package requires --fdw <name>."
+        exit 1
+    fi
+}
+
+pg_bindir() {
+    pg_config --bindir
+}
+
+pg_libdir() {
+    pg_config --pkglibdir
+}
+
+pg_sharedir() {
+    pg_config --sharedir
 }
 
 check_dependencies() {
     log_info "Checking dependencies..."
-
-    # Check for Rust
-    if ! command -v rustc &> /dev/null; then
-        log_error "Rust is not installed. Please install Rust first:"
-        echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
-        exit 1
+    require_command rustc "Rust is not installed. Please install Rust first."
+    require_command cargo "Cargo is not installed. Please install Rust/Cargo first."
+    require_command pg_config "pg_config not found. Please install PostgreSQL development packages."
+    require_command git "Git is not installed. Please install git first."
+    if [ "$BUILD_ONLY" = false ] || [ "$INSTALL_ONLY" = true ]; then
+        require_command psql "psql not found. PostgreSQL client tools are required for registration."
     fi
-
-    # Check for cargo
-    if ! command -v cargo &> /dev/null; then
-        log_error "Cargo is not installed. Please install Rust/Cargo first."
-        exit 1
+    local version_output
+    version_output="$(pg_config --version)"
+    if [[ ! "$version_output" =~ "PostgreSQL ${PG_VERSION}" ]]; then
+        log_warn "pg_config reports: $version_output"
+        log_warn "Expected PostgreSQL ${PG_VERSION}. Proceeding anyway."
     fi
-
-    # Check for pg_config
-    if ! command -v pg_config &> /dev/null; then
-        log_error "pg_config not found. Please ensure PostgreSQL development packages are installed."
-        echo "  Ubuntu/Debian: sudo apt install postgresql-server-dev-${PG_VERSION}"
-        echo "  RHEL/Fedora: sudo dnf install postgresql${PG_VERSION}-devel"
-        exit 1
-    fi
-
-    # Verify PostgreSQL version
-    local pg_version_output
-    pg_version_output=$(pg_config --version)
-    if [[ ! "$pg_version_output" =~ "PostgreSQL ${PG_VERSION}" ]]; then
-        log_warn "pg_config reports: $pg_version_output"
-        log_warn "Expected PostgreSQL ${PG_VERSION}. Proceeding anyway..."
-    fi
-
-    # Check for git
-    if ! command -v git &> /dev/null; then
-        log_error "Git is not installed. Please install git first."
-        exit 1
-    fi
-
-    # Check for psql
-    if ! command -v psql &> /dev/null; then
-        log_warn "psql not found. Won't be able to enable extensions in database."
-    fi
-
     log_info "All dependencies satisfied."
-}
-
-install_pgrx() {
-    log_info "Installing/updating pgrx (PostgreSQL extension framework)..."
-
-    # Install pgrx CLI with specific version matching Cargo.toml
-    cargo install cargo-pgrx --version "=0.16.1" --locked
-
-    # Initialize pgrx for the target PostgreSQL version
-    log_info "Initializing pgrx for PostgreSQL ${PG_VERSION}..."
-    cargo pgrx init --pg${PG_VERSION} "$(pg_config --bindir)/pg_config"
 }
 
 install_system_dependencies() {
     log_info "Installing system dependencies..."
-
-    if command -v apt-get &> /dev/null; then
-        # Debian/Ubuntu
+    if command -v apt-get >/dev/null 2>&1; then
         sudo apt-get update
         sudo apt-get install -y \
             build-essential \
@@ -170,8 +197,7 @@ install_system_dependencies() {
             zlib1g-dev \
             flex \
             bison
-    elif command -v dnf &> /dev/null; then
-        # RHEL/Fedora
+    elif command -v dnf >/dev/null 2>&1; then
         sudo dnf install -y \
             gcc \
             gcc-c++ \
@@ -185,8 +211,7 @@ install_system_dependencies() {
             zlib-devel \
             flex \
             bison
-    elif command -v yum &> /dev/null; then
-        # Older RHEL/CentOS
+    elif command -v yum >/dev/null 2>&1; then
         sudo yum install -y \
             gcc \
             gcc-c++ \
@@ -201,354 +226,485 @@ install_system_dependencies() {
             flex \
             bison
     else
-        log_warn "Unknown package manager. Please install build dependencies manually."
+        log_warn "Unknown package manager. Install build dependencies manually or use --skip-system-deps."
     fi
 }
 
-clone_repository() {
-    log_info "Cloning Supabase Wrappers repository..."
+install_pgrx() {
+    log_info "Installing/updating pgrx..."
+    cargo install cargo-pgrx --version "=${PGRX_VERSION}" --locked
+    log_info "Initializing pgrx for PostgreSQL ${PG_VERSION}..."
+    cargo pgrx init --pg"${PG_VERSION}" "$(pg_bindir)/pg_config"
+}
 
-    if [ -d "$INSTALL_DIR" ]; then
-        log_info "Repository already exists. Pulling latest changes..."
-        cd "$INSTALL_DIR" || exit 1
-        git pull origin main
+clone_repository() {
+    log_info "Syncing Supabase Wrappers repository..."
+    if [ -d "$INSTALL_DIR/.git" ]; then
+        git -C "$INSTALL_DIR" pull --ff-only origin main
+    elif [ -d "$INSTALL_DIR" ]; then
+        log_error "Install directory exists but is not a git checkout: $INSTALL_DIR"
+        exit 1
     else
         git clone "$WRAPPERS_REPO" "$INSTALL_DIR"
-        cd "$INSTALL_DIR" || exit 1
     fi
+}
+
+refresh_metadata() {
+    log_info "Refreshing wrapper metadata from upstream checkout..."
+    python3 "$SCRIPT_DIR/generate_wrappers_metadata.py" \
+        --wrappers-root "$INSTALL_DIR" \
+        --output "$METADATA_FILE"
 }
 
 build_fdw() {
     local fdw_name="$1"
+    local feature_name="$fdw_name"
+    if is_wasm_fdw "$fdw_name"; then
+        feature_name="wasm_fdw"
+    fi
     log_info "Building ${fdw_name} for PostgreSQL ${PG_VERSION}..."
-
     cd "$INSTALL_DIR/wrappers" || exit 1
-
-    # Build with the specific FDW feature and PostgreSQL version
-    # Use sudo with preserved environment variables for cargo/pgrx
     sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" \
         "$HOME/.cargo/bin/cargo" pgrx install \
-        --pg-config "$(pg_config --bindir)/pg_config" \
-        --features "pg${PG_VERSION},${fdw_name}" \
+        --pg-config "$(pg_bindir)/pg_config" \
+        --features "pg${PG_VERSION},${feature_name}" \
         --release
-
-    if [ $? -eq 0 ]; then
-        log_info "Successfully built and installed ${fdw_name}"
-        return 0
-    else
-        log_error "Failed to build ${fdw_name}"
-        return 1
-    fi
+    log_info "Successfully built and installed ${fdw_name}"
 }
 
-build_all_native_fdws() {
-    log_info "Building all native FDWs..."
-
+build_all_fdws() {
+    log_info "Building all supported FDWs..."
     cd "$INSTALL_DIR/wrappers" || exit 1
-
-    # Build with all native FDWs at once (more efficient)
-    # Use sudo with preserved environment variables for cargo/pgrx
     sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" \
         "$HOME/.cargo/bin/cargo" pgrx install \
-        --pg-config "$(pg_config --bindir)/pg_config" \
-        --features "pg${PG_VERSION},native_fdws,wasm_fdw" \
+        --pg-config "$(pg_bindir)/pg_config" \
+        --features "pg${PG_VERSION},all_fdws" \
         --release
+    log_info "Successfully built and installed all supported FDWs"
+}
 
-    if [ $? -eq 0 ]; then
-        log_info "Successfully built and installed all native FDWs"
-        return 0
-    else
-        log_error "Failed to build native FDWs"
-        return 1
+verify_installation_artifacts() {
+    log_info "Verifying installed extension artifacts..."
+    if [ ! -f "$(pg_sharedir)/extension/wrappers.control" ]; then
+        log_error "Missing $(pg_sharedir)/extension/wrappers.control"
+        exit 1
     fi
+    if ! compgen -G "$(pg_sharedir)/extension/wrappers--*.sql" >/dev/null; then
+        log_error "No wrappers SQL files found under $(pg_sharedir)/extension"
+        exit 1
+    fi
+    if ! compgen -G "$(pg_libdir)/wrappers*.so" >/dev/null; then
+        log_error "No wrappers shared library found under $(pg_libdir)"
+        exit 1
+    fi
+
+    if [ -n "${WRAPPERS_VERSION:-}" ]; then
+        if [ ! -f "$(pg_sharedir)/extension/wrappers--${WRAPPERS_VERSION}.sql" ]; then
+            log_error "Expected SQL file for metadata version ${WRAPPERS_VERSION}: $(pg_sharedir)/extension/wrappers--${WRAPPERS_VERSION}.sql"
+            exit 1
+        fi
+
+        if ! compgen -G "$(pg_libdir)/wrappers-${WRAPPERS_VERSION}.so" >/dev/null; then
+            log_error "Expected shared library for metadata version ${WRAPPERS_VERSION}: $(pg_libdir)/wrappers-${WRAPPERS_VERSION}.so"
+            exit 1
+        fi
+    fi
+
+    if [ -f "$INSTALL_DIR/wrappers/Cargo.toml" ]; then
+        local checkout_version
+        checkout_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$INSTALL_DIR/wrappers/Cargo.toml" | head -n 1)"
+        if [ -n "${WRAPPERS_VERSION:-}" ] && [ -n "$checkout_version" ] && [ "$checkout_version" != "$WRAPPERS_VERSION" ]; then
+            log_error "Metadata version ${WRAPPERS_VERSION} does not match upstream checkout version ${checkout_version} in $INSTALL_DIR"
+            exit 1
+        fi
+    fi
+
+    local available_version
+    available_version="$(psql_cmd -At -c "SELECT default_version FROM pg_available_extensions WHERE name = 'wrappers';" || true)"
+    if [ -n "${WRAPPERS_VERSION:-}" ] && [ -n "$available_version" ] && [ "$available_version" != "$WRAPPERS_VERSION" ]; then
+        log_error "Installed extension default version ${available_version} does not match metadata version ${WRAPPERS_VERSION}"
+        exit 1
+    fi
+
+    local installed_version
+    installed_version="$(psql_cmd -At -c "SELECT extversion FROM pg_extension WHERE extname = 'wrappers';" || true)"
+    if [ -n "${WRAPPERS_VERSION:-}" ] && [ -n "$installed_version" ] && [ "$installed_version" != "$WRAPPERS_VERSION" ]; then
+        log_error "Installed extension version ${installed_version} does not match metadata version ${WRAPPERS_VERSION}"
+        exit 1
+    fi
+
+    log_info "Extension artifacts look present."
 }
 
 enable_extension() {
     log_info "Enabling wrappers extension in PostgreSQL..."
-
-    export PGPASSWORD="$PG_PASSWORD"
-    psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" <<EOF
--- Create the wrappers extension
+    psql_cmd <<'EOF'
 CREATE EXTENSION IF NOT EXISTS wrappers;
-
--- Verify installation
 SELECT * FROM pg_available_extensions WHERE name = 'wrappers';
 EOF
+    log_info "Wrappers extension enabled successfully"
+}
 
-    if [ $? -eq 0 ]; then
-        log_info "Wrappers extension enabled successfully"
+registration_sql_for_fdw() {
+    local fdw_name="$1"
+    local entry parts wrapper_name handler_name validator_name
+    for entry in "${FDW_REGISTRATIONS[@]}"; do
+        IFS='|' read -r -a parts <<<"$entry"
+        if [ "${parts[0]}" = "$fdw_name" ]; then
+            wrapper_name="${parts[1]}"
+            handler_name="${parts[2]}"
+            validator_name="${parts[3]}"
+            cat <<EOF
+
+    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = '${wrapper_name}') THEN
+        CREATE FOREIGN DATA WRAPPER ${wrapper_name}
+            HANDLER ${handler_name}
+            VALIDATOR ${validator_name};
+    END IF;
+EOF
+            return 0
+        fi
+    done
+    log_error "No registration metadata found for ${fdw_name}"
+    exit 1
+}
+
+target_wrapper_names() {
+    local wrapper_names=()
+    local entry parts fdw_name
+
+    if [ -n "$SELECTED_FDW" ]; then
+        if is_native_fdw "$SELECTED_FDW"; then
+            for entry in "${FDW_REGISTRATIONS[@]}"; do
+                IFS='|' read -r -a parts <<<"$entry"
+                if [ "${parts[0]}" = "$SELECTED_FDW" ]; then
+                    wrapper_names+=("${parts[1]}")
+                    break
+                fi
+            done
+        else
+            wrapper_names+=("wasm_wrapper")
+        fi
     else
-        log_error "Failed to enable wrappers extension"
-        return 1
+        for entry in "${FDW_REGISTRATIONS[@]}"; do
+            IFS='|' read -r -a parts <<<"$entry"
+            fdw_name="${parts[0]}"
+            if is_native_fdw "$fdw_name"; then
+                wrapper_names+=("${parts[1]}")
+            fi
+        done
+        wrapper_names+=("wasm_wrapper")
     fi
+
+    printf '%s\n' "${wrapper_names[@]}"
+}
+
+wrapper_exists() {
+    local wrapper_name="$1"
+    local escaped
+    escaped="$(sql_quote "$wrapper_name")"
+    [ "$(psql_cmd -At -c "SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = '${escaped}' LIMIT 1;")" = "1" ]
+}
+
+capture_wrapper_statuses() {
+    local phase="$1"
+    local wrapper_name
+
+    if [ "$phase" = "before" ]; then
+        REPORT_WRAPPERS=()
+        REPORT_STATUSES=()
+    fi
+
+    while IFS= read -r wrapper_name; do
+        [ -n "$wrapper_name" ] || continue
+        if [ "$phase" = "before" ]; then
+            REPORT_WRAPPERS+=("$wrapper_name")
+            if wrapper_exists "$wrapper_name"; then
+                REPORT_STATUSES+=("already_exists")
+            else
+                REPORT_STATUSES+=("missing")
+            fi
+        else
+            local i
+            for i in "${!REPORT_WRAPPERS[@]}"; do
+                if [ "${REPORT_WRAPPERS[$i]}" = "$wrapper_name" ]; then
+                    if wrapper_exists "$wrapper_name"; then
+                        if [ "${REPORT_STATUSES[$i]}" = "missing" ]; then
+                            REPORT_STATUSES[$i]="created_now"
+                        else
+                            REPORT_STATUSES[$i]="already_existed"
+                        fi
+                    else
+                        REPORT_STATUSES[$i]="still_missing"
+                    fi
+                fi
+            done
+        fi
+    done < <(target_wrapper_names)
+}
+
+report_wrapper_statuses() {
+    local i
+    local created=()
+    local skipped=()
+    local missing=()
+    log_info "Wrapper registration status for this run:"
+    for i in "${!REPORT_WRAPPERS[@]}"; do
+        log_info "  ${REPORT_WRAPPERS[$i]}: ${REPORT_STATUSES[$i]}"
+        case "${REPORT_STATUSES[$i]}" in
+            created_now)
+                created+=("${REPORT_WRAPPERS[$i]}")
+                ;;
+            already_existed|already_exists)
+                skipped+=("${REPORT_WRAPPERS[$i]}")
+                ;;
+            still_missing|missing)
+                missing+=("${REPORT_WRAPPERS[$i]}")
+                ;;
+        esac
+    done
+    if [ "${#created[@]}" -gt 0 ]; then
+        log_info "Created this run: ${created[*]}"
+    fi
+    if [ "${#skipped[@]}" -gt 0 ]; then
+        log_info "Skipped because already present: ${skipped[*]}"
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        log_warn "Still missing after registration attempt: ${missing[*]}"
+    fi
+}
+
+lookup_wasm_package_metadata() {
+    local fdw_name="$1"
+    local entry parts
+    for entry in "${WASM_PACKAGE_METADATA[@]}"; do
+        IFS='|' read -r -a parts <<<"$entry"
+        if [ "${parts[0]}" = "$fdw_name" ]; then
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+    return 1
+}
+
+print_wasm_package_metadata() {
+    local entry parts catalog_name
+    if ! is_wasm_fdw "$SELECTED_FDW"; then
+        log_error "--print-wasm-package only supports Wasm FDWs."
+        exit 1
+    fi
+    if ! entry="$(lookup_wasm_package_metadata "$SELECTED_FDW")"; then
+        log_error "No Wasm package metadata found for ${SELECTED_FDW}"
+        exit 1
+    fi
+    IFS='|' read -r -a parts <<<"$entry"
+    catalog_name="$(fdw_to_catalog_name "$SELECTED_FDW")"
+    cat <<EOF
+FDW: ${parts[0]}
+Package Name: ${parts[1]}
+Package Version: ${parts[2]}
+Package URL: ${parts[3]}
+Package Checksum: ${parts[4]}
+Required Wrappers Version: ${parts[5]}
+
+Sample SQL:
+CREATE SERVER ${catalog_name}_server
+  FOREIGN DATA WRAPPER wasm_wrapper
+  OPTIONS (
+    fdw_package_url '${parts[3]}',
+    fdw_package_name '${parts[1]}',
+    fdw_package_version '${parts[2]}',
+    fdw_package_checksum '${parts[4]}'
+  );
+EOF
 }
 
 create_fdw_wrappers() {
     log_info "Creating Foreign Data Wrapper definitions..."
+    local sql include_wasm_wrapper=false fdw_name
+    local native_fdws_to_install=()
 
-    export PGPASSWORD="$PG_PASSWORD"
-    psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" <<'EOF'
--- Create all native FDW wrappers (ignore errors if already exist)
+    capture_wrapper_statuses before
 
+    if [ -n "$SELECTED_FDW" ]; then
+        if is_native_fdw "$SELECTED_FDW"; then
+            native_fdws_to_install=("$SELECTED_FDW")
+        else
+            include_wasm_wrapper=true
+        fi
+    else
+        native_fdws_to_install=("${NATIVE_FDWS[@]}")
+        include_wasm_wrapper=true
+    fi
+
+    sql="$(cat <<'EOF'
 DO $$
 BEGIN
-    -- Stripe FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'stripe_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER stripe_wrapper
-            HANDLER stripe_fdw_handler
-            VALIDATOR stripe_fdw_validator;
-    END IF;
+EOF
+)"
 
-    -- BigQuery FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'bigquery_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER bigquery_wrapper
-            HANDLER big_query_fdw_handler
-            VALIDATOR big_query_fdw_validator;
-    END IF;
+    for fdw_name in "${native_fdws_to_install[@]}"; do
+        sql+="$(registration_sql_for_fdw "$fdw_name")"
+    done
 
-    -- ClickHouse FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'clickhouse_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER clickhouse_wrapper
-            HANDLER click_house_fdw_handler
-            VALIDATOR click_house_fdw_validator;
-    END IF;
+    if [ "$include_wasm_wrapper" = true ]; then
+        sql+="$(cat <<'EOF'
 
-    -- Firebase FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'firebase_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER firebase_wrapper
-            HANDLER firebase_fdw_handler
-            VALIDATOR firebase_fdw_validator;
-    END IF;
-
-    -- S3 FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 's3_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER s3_wrapper
-            HANDLER s3_fdw_handler
-            VALIDATOR s3_fdw_validator;
-    END IF;
-
-    -- S3 Vectors FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 's3_vectors_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER s3_vectors_wrapper
-            HANDLER s3_vectors_fdw_handler
-            VALIDATOR s3_vectors_fdw_validator;
-    END IF;
-
-    -- Airtable FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'airtable_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER airtable_wrapper
-            HANDLER airtable_fdw_handler
-            VALIDATOR airtable_fdw_validator;
-    END IF;
-
-    -- Auth0 FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'auth0_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER auth0_wrapper
-            HANDLER auth0_fdw_handler
-            VALIDATOR auth0_fdw_validator;
-    END IF;
-
-    -- Cognito FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'cognito_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER cognito_wrapper
-            HANDLER cognito_fdw_handler
-            VALIDATOR cognito_fdw_validator;
-    END IF;
-
-    -- Logflare FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'logflare_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER logflare_wrapper
-            HANDLER logflare_fdw_handler
-            VALIDATOR logflare_fdw_validator;
-    END IF;
-
-    -- MS SQL Server FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'mssql_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER mssql_wrapper
-            HANDLER mssql_fdw_handler
-            VALIDATOR mssql_fdw_validator;
-    END IF;
-
-    -- Redis FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'redis_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER redis_wrapper
-            HANDLER redis_fdw_handler
-            VALIDATOR redis_fdw_validator;
-    END IF;
-
-    -- DuckDB FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'duckdb_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER duckdb_wrapper
-            HANDLER duckdb_fdw_handler
-            VALIDATOR duckdb_fdw_validator;
-    END IF;
-
-    -- Apache Iceberg FDW
-    IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'iceberg_wrapper') THEN
-        CREATE FOREIGN DATA WRAPPER iceberg_wrapper
-            HANDLER iceberg_fdw_handler
-            VALIDATOR iceberg_fdw_validator;
-    END IF;
-
-    -- WASM FDW (for loading dynamic Wasm wrappers like Stripe, Snowflake, etc.)
     IF NOT EXISTS (SELECT 1 FROM pg_foreign_data_wrapper WHERE fdwname = 'wasm_wrapper') THEN
         CREATE FOREIGN DATA WRAPPER wasm_wrapper
             HANDLER wasm_fdw_handler
             VALIDATOR wasm_fdw_validator;
     END IF;
-END $$;
-
-SELECT 'All FDW wrappers created successfully.' as message;
 EOF
-
-    if [ $? -eq 0 ]; then
-        log_info "FDW wrappers created successfully"
-    else
-        log_warn "Some FDW wrappers may have failed to create"
+)"
     fi
-}
 
-create_sample_servers() {
-    log_info "Creating sample foreign server configurations..."
-
-    export PGPASSWORD="$PG_PASSWORD"
-    psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" <<'EOF'
--- Sample Stripe FDW Server (replace with actual API key)
--- CREATE SERVER stripe_server
---   FOREIGN DATA WRAPPER stripe_wrapper
---   OPTIONS (
---     api_key 'sk_test_xxx'
---   );
-
--- Sample BigQuery FDW Server (replace with actual credentials)
--- CREATE SERVER bigquery_server
---   FOREIGN DATA WRAPPER bigquery_wrapper
---   OPTIONS (
---     sa_key '{"type": "service_account", ...}',
---     project_id 'your-project-id',
---     dataset_id 'your-dataset-id'
---   );
-
--- Sample S3 FDW Server
--- CREATE SERVER s3_server
---   FOREIGN DATA WRAPPER s3_wrapper
---   OPTIONS (
---     aws_access_key_id 'xxx',
---     aws_secret_access_key 'xxx',
---     aws_region 'us-east-1'
---   );
-
--- Sample ClickHouse FDW Server
--- CREATE SERVER clickhouse_server
---   FOREIGN DATA WRAPPER clickhouse_wrapper
---   OPTIONS (
---     conn_string 'tcp://default:password@localhost:9000/default'
---   );
-
--- Sample Redis FDW Server
--- CREATE SERVER redis_server
---   FOREIGN DATA WRAPPER redis_wrapper
---   OPTIONS (
---     conn_string 'redis://localhost:6379'
---   );
-
-SELECT 'Sample server configurations created (commented out). Edit to enable.' as message;
+    sql+="$(cat <<'EOF'
+END $$;
 EOF
+)"
+
+    printf '%s\n' "$sql" | psql_cmd -v ON_ERROR_STOP=1
+    capture_wrapper_statuses after
+    log_info "FDW wrappers created successfully"
+    report_wrapper_statuses
 }
 
 print_available_wrappers() {
     log_info "Listing available FDW wrappers after installation..."
-
-    export PGPASSWORD="$PG_PASSWORD"
-    psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" <<EOF
--- List all available foreign data wrappers
-SELECT fdw.fdwname as wrapper_name,
-       fdw.fdwowner::regrole as owner
+    psql_cmd <<'EOF'
+SELECT fdw.fdwname AS wrapper_name,
+       fdw.fdwowner::regrole AS owner
 FROM pg_foreign_data_wrapper fdw
 ORDER BY fdw.fdwname;
 EOF
 }
 
-# Parse command line arguments
-while [[ $# -gt 0 ]]; do
-    case $1 in
-        --build-only)
-            BUILD_ONLY=true
-            shift
-            ;;
-        --install-only)
-            INSTALL_ONLY=true
-            shift
-            ;;
-        --fdw)
-            SELECTED_FDW="$2"
-            shift 2
-            ;;
-        --list)
-            usage
-            ;;
-        --help)
-            usage
-            ;;
-        *)
-            log_error "Unknown option: $1"
-            usage
-            ;;
-    esac
-done
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --build-only)
+                BUILD_ONLY=true
+                shift
+                ;;
+            --install-only)
+                INSTALL_ONLY=true
+                shift
+                ;;
+            --fdw)
+                SELECTED_FDW="${2:-}"
+                shift 2
+                ;;
+            --pg-version)
+                PG_VERSION="${2:-}"
+                shift 2
+                ;;
+            --pg-user)
+                PG_USER="${2:-}"
+                shift 2
+                ;;
+            --pg-password)
+                PG_PASSWORD="${2:-}"
+                shift 2
+                ;;
+            --pg-host)
+                PG_HOST="${2:-}"
+                shift 2
+                ;;
+            --pg-port)
+                PG_PORT="${2:-}"
+                shift 2
+                ;;
+            --pg-database)
+                PG_DATABASE="${2:-}"
+                shift 2
+                ;;
+            --install-dir)
+                INSTALL_DIR="${2:-}"
+                shift 2
+                ;;
+            --repo)
+                WRAPPERS_REPO="${2:-}"
+                shift 2
+                ;;
+            --skip-system-deps)
+                SKIP_SYSTEM_DEPS=true
+                shift
+                ;;
+            --skip-pgrx-init)
+                SKIP_PGRX_INIT=true
+                shift
+                ;;
+            --refresh-metadata)
+                REFRESH_METADATA=true
+                shift
+                ;;
+            --print-wasm-package)
+                PRINT_WASM_PACKAGE=true
+                shift
+                ;;
+            --list)
+                usage
+                ;;
+            --help)
+                usage
+                ;;
+            *)
+                log_error "Unknown option: $1"
+                usage 1
+                ;;
+        esac
+    done
+}
 
-# Main installation flow
 main() {
+    parse_args "$@"
     log_info "=========================================="
     log_info "Supabase Wrappers FDW Installation Script"
     log_info "Target: PostgreSQL ${PG_VERSION}"
     log_info "=========================================="
 
-    if [ "$INSTALL_ONLY" = false ]; then
-        check_dependencies
-        install_system_dependencies
-        install_pgrx
-        clone_repository
+    validate_modes
+    validate_selected_fdw
+    if [ "$PRINT_WASM_PACKAGE" = true ]; then
+        print_wasm_package_metadata
+        exit 0
+    fi
+    check_dependencies
 
+    if [ "$INSTALL_ONLY" = false ]; then
+        if [ "$SKIP_SYSTEM_DEPS" = false ]; then
+            install_system_dependencies
+        else
+            log_info "Skipping system dependency installation."
+        fi
+        clone_repository
+        if [ "$REFRESH_METADATA" = true ]; then
+            refresh_metadata
+        fi
+        if [ "$SKIP_PGRX_INIT" = false ]; then
+            install_pgrx
+        else
+            log_info "Skipping cargo-pgrx install/init."
+        fi
         if [ -n "$SELECTED_FDW" ]; then
-            # Build specific FDW
             build_fdw "$SELECTED_FDW"
         else
-            # Build all native FDWs
-            build_all_native_fdws
+            build_all_fdws
         fi
+    else
+        verify_installation_artifacts
     fi
 
     if [ "$BUILD_ONLY" = false ]; then
         enable_extension
         create_fdw_wrappers
         print_available_wrappers
-        log_info ""
-        log_info "=========================================="
-        log_info "Installation complete!"
-        log_info "=========================================="
-        log_info ""
-        log_info "Next steps:"
-        log_info "1. Create a foreign server for your data source"
-        log_info "2. Create foreign tables to query external data"
-        log_info ""
-        log_info "Example (Stripe):"
-        log_info "  CREATE SERVER stripe_server"
-        log_info "    FOREIGN DATA WRAPPER stripe_wrapper"
-        log_info "    OPTIONS (api_key 'sk_test_xxx');"
-        log_info ""
-        log_info "  CREATE FOREIGN TABLE stripe_customers ("
-        log_info "    id text,"
-        log_info "    email text,"
-        log_info "    name text"
-        log_info "  ) SERVER stripe_server"
-        log_info "    OPTIONS (object 'customers');"
-        log_info ""
-        log_info "Documentation: https://fdw.dev/"
+        log_info "Installation complete."
+        log_info "For Wasm wrappers, create servers with FOREIGN DATA WRAPPER wasm_wrapper and fdw_package_* options."
     else
-        log_info ""
-        log_info "Build complete! Run without --build-only to install."
+        log_info "Build complete. Run without --build-only to register in PostgreSQL."
     fi
 }
 
-main
+main "$@"
