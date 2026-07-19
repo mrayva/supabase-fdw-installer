@@ -90,6 +90,16 @@ def find_wrappers_version(cargo_toml: dict) -> str:
     return cargo_toml["package"]["version"]
 
 
+def find_pgrx_version(cargo_toml: dict) -> str:
+    dependency = cargo_toml["dependencies"]["pgrx"]
+    version = dependency["version"] if isinstance(dependency, dict) else dependency
+    return version.lstrip("=")
+
+
+def find_rust_version(workspace_toml: dict) -> str:
+    return workspace_toml["workspace"]["package"]["rust-version"]
+
+
 def find_git_head(wrappers_root: pathlib.Path) -> str:
     try:
         return subprocess.check_output(
@@ -111,7 +121,10 @@ def main() -> int:
     cargo_path = wrappers_root / "wrappers" / "Cargo.toml"
 
     cargo_toml = load_toml(cargo_path)
+    workspace_toml = load_toml(wrappers_root / "Cargo.toml")
     wrappers_version = find_wrappers_version(cargo_toml)
+    pgrx_version = find_pgrx_version(cargo_toml)
+    rust_version = find_rust_version(workspace_toml)
     wrappers_git_head = find_git_head(wrappers_root)
     native_fdws = find_native_fdws(cargo_toml)
     wasm_entries = find_wasm_catalog_entries(wrappers_root)
@@ -144,6 +157,8 @@ def main() -> int:
             "",
             f'WRAPPERS_VERSION="{wrappers_version}"',
             f'WRAPPERS_GIT_HEAD="{wrappers_git_head}"',
+            f'UPSTREAM_PGRX_VERSION="{pgrx_version}"',
+            f'WRAPPERS_RUST_VERSION="{rust_version}"',
             "",
             render_shell_array("NATIVE_FDWS", native_fdws),
             "",

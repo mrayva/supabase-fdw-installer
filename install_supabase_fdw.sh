@@ -12,7 +12,7 @@ PG_DATABASE="${PG_DATABASE:-postgres}"
 WRAPPERS_REPO="${WRAPPERS_REPO:-https://github.com/supabase/wrappers.git}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/supabase-wrappers}"
 PG_VERSION="${PG_VERSION:-18}"
-PGRX_VERSION="${PGRX_VERSION:-0.16.1}"
+PGRX_VERSION_OVERRIDE="${PGRX_VERSION:-}"
 SKIP_SYSTEM_DEPS="${SKIP_SYSTEM_DEPS:-false}"
 SKIP_PGRX_INIT="${SKIP_PGRX_INIT:-false}"
 REFRESH_METADATA="${REFRESH_METADATA:-false}"
@@ -30,6 +30,8 @@ fi
 
 # shellcheck source=/dev/null
 source "$METADATA_FILE"
+
+PGRX_VERSION="${PGRX_VERSION_OVERRIDE:-${UPSTREAM_PGRX_VERSION:-0.16.1}}"
 
 SELECTED_FDW=""
 BUILD_ONLY=false
@@ -109,6 +111,10 @@ require_command() {
     fi
 }
 
+version_lt() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$1" ]
+}
+
 psql_cmd() {
     PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG_DATABASE" "$@"
 }
@@ -178,6 +184,12 @@ check_dependencies() {
     if [[ ! "$version_output" =~ "PostgreSQL ${PG_VERSION}" ]]; then
         log_warn "pg_config reports: $version_output"
         log_warn "Expected PostgreSQL ${PG_VERSION}. Proceeding anyway."
+    fi
+    local rust_version
+    rust_version="$(rustc --version | awk '{print $2}')"
+    if [ -n "${WRAPPERS_RUST_VERSION:-}" ] && version_lt "$rust_version" "$WRAPPERS_RUST_VERSION"; then
+        log_error "Rust ${rust_version} is too old; upstream wrappers requires Rust ${WRAPPERS_RUST_VERSION} or newer."
+        exit 1
     fi
     log_info "All dependencies satisfied."
 }
@@ -254,6 +266,9 @@ refresh_metadata() {
     python3 "$SCRIPT_DIR/generate_wrappers_metadata.py" \
         --wrappers-root "$INSTALL_DIR" \
         --output "$METADATA_FILE"
+    # shellcheck source=/dev/null
+    source "$METADATA_FILE"
+    PGRX_VERSION="${PGRX_VERSION_OVERRIDE:-${UPSTREAM_PGRX_VERSION:-0.16.1}}"
 }
 
 build_fdw() {
@@ -316,6 +331,15 @@ verify_installation_artifacts() {
         if [ -n "${WRAPPERS_VERSION:-}" ] && [ -n "$checkout_version" ] && [ "$checkout_version" != "$WRAPPERS_VERSION" ]; then
             log_error "Metadata version ${WRAPPERS_VERSION} does not match upstream checkout version ${checkout_version} in $INSTALL_DIR"
             exit 1
+        fi
+
+        if [ -d "$INSTALL_DIR/.git" ] && [ -n "${WRAPPERS_GIT_HEAD:-}" ] && [ "$WRAPPERS_GIT_HEAD" != "unknown" ]; then
+            local checkout_head
+            checkout_head="$(git -C "$INSTALL_DIR" rev-parse HEAD)"
+            if [ "$checkout_head" != "$WRAPPERS_GIT_HEAD" ]; then
+                log_error "Metadata revision ${WRAPPERS_GIT_HEAD} does not match upstream checkout revision ${checkout_head} in $INSTALL_DIR"
+                exit 1
+            fi
         fi
     fi
 
@@ -665,8 +689,8 @@ main() {
     log_info "=========================================="
 
     validate_modes
-    validate_selected_fdw
     if [ "$PRINT_WASM_PACKAGE" = true ]; then
+        validate_selected_fdw
         print_wasm_package_metadata
         exit 0
     fi
@@ -682,6 +706,7 @@ main() {
         if [ "$REFRESH_METADATA" = true ]; then
             refresh_metadata
         fi
+        validate_selected_fdw
         if [ "$SKIP_PGRX_INIT" = false ]; then
             install_pgrx
         else
@@ -693,6 +718,7 @@ main() {
             build_all_fdws
         fi
     else
+        validate_selected_fdw
         verify_installation_artifacts
     fi
 

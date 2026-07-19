@@ -12,11 +12,14 @@ A shell-based installer for [Supabase Wrappers](https://github.com/supabase/wrap
 | BigQuery | Google BigQuery | ✅ | ✅ |
 | ClickHouse | ClickHouse | ✅ | ✅ |
 | Cognito | AWS Cognito | ✅ | ❌ |
+| DynamoDB | AWS DynamoDB | ✅ | ✅ |
 | DuckDB | DuckDB | ✅ | ❌ |
 | Firebase | Google Firebase | ✅ | ❌ |
 | Iceberg | Apache Iceberg | ✅ | ❌ |
 | Logflare | Logflare | ✅ | ❌ |
 | MS SQL | Microsoft SQL Server | ✅ | ❌ |
+| MongoDB | MongoDB | ✅ | ✅ |
+| MySQL | MySQL | ✅ | ✅ |
 | Redis | Redis | ✅ | ❌ |
 | S3 | AWS S3 | ✅ | ❌ |
 | S3 Vectors | AWS S3 Vectors | ✅ | ✅ |
@@ -42,14 +45,14 @@ A shell-based installer for [Supabase Wrappers](https://github.com/supabase/wrap
 ## Prerequisites
 
 - PostgreSQL with development headers
-- Rust toolchain (`rustc`, `cargo`)
+- Rust 1.88 or newer (`rustc`, `cargo`)
 - Git
 - Build tools (`gcc`, `make`, etc.)
 
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/supabase-fdw-installer.git
+git clone https://github.com/mrayva/supabase-fdw-installer.git
 cd supabase-fdw-installer
 chmod +x install_supabase_fdw.sh smoke_test.sh
 ```
@@ -97,6 +100,8 @@ export PG_PORT=5432
 export PG_DATABASE=postgres
 export PG_VERSION=18
 export INSTALL_DIR="$HOME/supabase-wrappers"
+# Optional override; normally generated from upstream metadata
+export PGRX_VERSION=0.16.1
 ```
 
 Equivalent CLI flags:
@@ -118,6 +123,7 @@ Equivalent CLI flags:
 - Wasm selections such as `shopify_fdw` build and register the shared `wasm_wrapper` runtime. Individual Wasm integrations are configured later with `CREATE SERVER ... FOREIGN DATA WRAPPER wasm_wrapper` and `fdw_package_*` options.
 - `--install-only` now verifies that the PostgreSQL extension artifacts already exist before running any SQL.
 - Native FDW features, Wasm FDW names, and native handler/validator registrations are now generated from an upstream `supabase/wrappers` checkout and stored in [wrappers_metadata.sh](/home/mrayva/wrappers-script/wrappers_metadata.sh).
+- The required Rust and cargo-pgrx versions are generated from upstream Cargo manifests; local overrides remain available through `PGRX_VERSION`.
 - Native registration extraction prefers upstream `tests.rs` files and falls back to upstream FDW `README.md` files if the test layout changes.
 - Wasm package URL, package name, version, checksum, and required wrappers version are generated from upstream catalog docs and can be printed with `--print-wasm-package`.
 - Installer output now reports wrapper registration status for the current run and summarizes which wrappers were created, skipped because they already existed, or are still missing.
