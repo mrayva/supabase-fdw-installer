@@ -13,6 +13,7 @@ WRAPPERS_REPO="${WRAPPERS_REPO:-https://github.com/supabase/wrappers.git}"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/supabase-wrappers}"
 PG_VERSION="${PG_VERSION:-18}"
 PGRX_VERSION_OVERRIDE="${PGRX_VERSION:-}"
+LIBCLANG_PATH="${LIBCLANG_PATH:-}"
 SKIP_SYSTEM_DEPS="${SKIP_SYSTEM_DEPS:-false}"
 SKIP_PGRX_INIT="${SKIP_PGRX_INIT:-false}"
 REFRESH_METADATA="${REFRESH_METADATA:-false}"
@@ -78,7 +79,7 @@ Options:
 
 Environment variables:
   PG_USER, PG_PASSWORD, PG_HOST, PG_PORT, PG_DATABASE
-  PG_VERSION, INSTALL_DIR, WRAPPERS_REPO, PGRX_VERSION
+  PG_VERSION, INSTALL_DIR, WRAPPERS_REPO, PGRX_VERSION, LIBCLANG_PATH
   SKIP_SYSTEM_DEPS=true, SKIP_PGRX_INIT=true, REFRESH_METADATA=true
 EOF
     echo ""
@@ -279,7 +280,7 @@ build_fdw() {
     fi
     log_info "Building ${fdw_name} for PostgreSQL ${PG_VERSION}..."
     cd "$INSTALL_DIR/wrappers" || exit 1
-    sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" \
+    sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" ${LIBCLANG_PATH:+LIBCLANG_PATH="$LIBCLANG_PATH"} \
         "$HOME/.cargo/bin/cargo" pgrx install \
         --pg-config "$(pg_bindir)/pg_config" \
         --features "pg${PG_VERSION},${feature_name}" \
@@ -290,7 +291,7 @@ build_fdw() {
 build_all_fdws() {
     log_info "Building all supported FDWs..."
     cd "$INSTALL_DIR/wrappers" || exit 1
-    sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" \
+    sudo CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup" PGRX_HOME="$HOME/.pgrx" ${LIBCLANG_PATH:+LIBCLANG_PATH="$LIBCLANG_PATH"} \
         "$HOME/.cargo/bin/cargo" pgrx install \
         --pg-config "$(pg_bindir)/pg_config" \
         --features "pg${PG_VERSION},all_fdws" \
